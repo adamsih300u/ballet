@@ -1,0 +1,8 @@
+target
+.git
+.github
+*.state.json
+*.state.json.tmp
+.env
+README.md
+passphrase_probe.py

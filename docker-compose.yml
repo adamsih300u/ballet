@@ -1,0 +1,50 @@
+# Ballet coordinator, container-native. Copy .env.example to .env and set at
+# least BALLET_ADMIN_TOKEN, then: docker compose up -d
+#
+# The coordinator speaks plain HTTP. It is published on localhost only; put your
+# own HTTPS reverse proxy (Caddy, nginx, Contour) in front of 127.0.0.1:8099 to
+# terminate TLS and expose it. If the proxy runs on another host, change the
+# published address to 0.0.0.0:8099 (and keep BALLET_TOKEN + BALLET_ADMIN_TOKEN
+# set, since it is then reachable on the LAN).
+
+services:
+  coordinator:
+    build: .
+    image: ghcr.io/adamsih300u/ballet:latest
+    container_name: ballet-coordinator
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8099:8099"
+    environment:
+      # Admin password for the web dashboard and /api/* (required).
+      BALLET_ADMIN_TOKEN: ${BALLET_ADMIN_TOKEN:?set BALLET_ADMIN_TOKEN in .env}
+      # Shared secret workers must present as X-Ballet-Token.
+      BALLET_TOKEN: ${BALLET_TOKEN:-}
+    command:
+      - serve
+      - --bind=0.0.0.0:8099
+      - --state=/data/ballet.state.json
+      - --key=${BALLET_KEY:-6PnQmAyBky9ZXJyZBv9QSGRUXkKh9HfnVsZWPn4YtcwoKy5vufUgfA3Ld7}
+      - --pattern=${BALLET_PATTERN:-dddY-****-****-****-****}
+      - --charset=${BALLET_CHARSET:-full}
+      - --block-size=${BALLET_BLOCK_SIZE:-4096}
+      - --lease-secs=${BALLET_LEASE_SECS:-900}
+    volumes:
+      - ballet-state:/data
+
+  # Optional in-stack worker for a quick local test:
+  #   docker compose --profile worker up -d --scale worker=4
+  # Real fleet workers normally run the released binary on bare metal / GPUs,
+  # or this same image elsewhere with BALLET_SERVER pointed at the coordinator.
+  worker:
+    image: ghcr.io/adamsih300u/ballet:latest
+    restart: unless-stopped
+    profiles: ["worker"]
+    depends_on: [coordinator]
+    environment:
+      BALLET_SERVER: ${BALLET_SERVER:-http://coordinator:8099}
+      BALLET_TOKEN: ${BALLET_TOKEN:-}
+    command: ["work"]
+
+volumes:
+  ballet-state:

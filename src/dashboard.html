@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Ballet Coordinator</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171e26; --panel2: #1e2731; --line: #2b3742;
+    --ink: #e6edf3; --muted: #8b98a5; --accent: #4fb0ff; --good: #35c66b;
+    --warn: #e5a13a; --bad: #e5484d; --radius: 10px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+    padding: 18px 24px; border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  header h1 { font-size: 18px; margin: 0; letter-spacing: 0.3px; }
+  header .sub { color: var(--muted); font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #conn { margin-left: auto; font-size: 13px; color: var(--muted); }
+  #conn.live::before { content: "\25CF "; color: var(--good); }
+  #conn.dead::before { content: "\25CF "; color: var(--bad); }
+  main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; }
+  .tile {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .tile .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .tile .value { font-size: 22px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .tile .value.small { font-size: 15px; font-weight: 500; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .tile .note { color: var(--muted); font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  section { margin-top: 26px; }
+  section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); margin: 0 0 12px; }
+  .bar-wrap { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; height: 20px; overflow: hidden; }
+  .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--good)); transition: width 0.6s ease; }
+  .bar-label { margin-top: 8px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; text-transform: uppercase; font-size: 11px; letter-spacing: 0.5px; }
+  td { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; }
+  .hit-card { border-color: var(--good); }
+  .empty { color: var(--muted); font-style: italic; }
+  form { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 12px; color: var(--muted); }
+  input {
+    background: var(--panel2); border: 1px solid var(--line); color: var(--ink);
+    border-radius: 7px; padding: 9px 11px; font: inherit; min-width: 220px;
+    font-variant-numeric: tabular-nums;
+  }
+  button {
+    background: var(--accent); color: #04121f; border: 0; border-radius: 7px;
+    padding: 10px 18px; font: inherit; font-weight: 600; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  #enq-msg { margin-top: 12px; font-size: 13px; min-height: 18px; }
+  #enq-msg.ok { color: var(--good); } #enq-msg.err { color: var(--bad); }
+  code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ballet Coordinator</h1>
+  <span class="sub" id="pattern">&mdash;</span>
+  <span id="conn">connecting&hellip;</span>
+</header>
+<main>
+  <section>
+    <div class="grid" id="tiles"></div>
+  </section>
+
+  <section>
+    <h2>Progress</h2>
+    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+    <div class="bar-label" id="bar-label">&mdash;</div>
+  </section>
+
+  <section>
+    <h2>Hits</h2>
+    <div class="card" id="hits-card"><span class="empty">No hits yet.</span></div>
+  </section>
+
+  <section>
+    <h2>Designate next blocks</h2>
+    <div class="card">
+      <form id="enq-form">
+        <div class="field">
+          <label for="enq-start">Start candidate index</label>
+          <input id="enq-start" inputmode="numeric" placeholder="e.g. 0" value="0">
+        </div>
+        <div class="field">
+          <label for="enq-count">How many candidates</label>
+          <input id="enq-count" inputmode="numeric" placeholder="e.g. 1000000" value="1000000">
+        </div>
+        <button type="submit">Queue to run next</button>
+      </form>
+      <div id="enq-msg"></div>
+      <p class="hint">
+        Pushes the blocks covering <code>[start, start+count)</code> to the front of the work
+        queue, so the next workers to ask get this range before the sequential frontier.
+        Blocks already finished, leased, or queued are skipped.
+      </p>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+function fmtBig(str) {
+  // str is a decimal integer possibly far beyond 2^53; show compact sci + raw.
+  if (str == null) return "—";
+  const n = Number(str);
+  if (!isFinite(n)) return str;
+  if (n >= 1e7) return n.toExponential(2);
+  return n.toLocaleString();
+}
+function fmtDuration(secs) {
+  secs = Math.floor(secs);
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  const s = secs % 60;
+  if (d) return `${d}d ${h}h ${m}m`;
+  if (h) return `${h}h ${m}m ${s}s`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+function tile(label, value, note, small) {
+  const cls = small ? "value small" : "value";
+  return `<div class="tile"><div class="label">${label}</div>` +
+         `<div class="${cls}">${value}</div>` +
+         (note ? `<div class="note">${note}</div>` : "") + `</div>`;
+}
+
+function render(s) {
+  $("pattern").textContent = s.pattern + "   ·   charset " + s.charset_len + " chars";
+  const completed = Number(s.completed_blocks);
+  const totalBlocks = Number(s.total_blocks);
+  const pct = totalBlocks > 0 ? (completed / totalBlocks) * 100 : 0;
+  // Retain many digits: this percentage is almost always microscopic.
+  const pctStr = pct === 0 ? "0" : pct < 0.0001 ? pct.toExponential(3) : pct.toFixed(6);
+
+  $("bar").style.width = Math.min(100, Math.max(pct, pct > 0 ? 0.4 : 0)) + "%";
+  $("bar-label").textContent =
+    `${completed.toLocaleString()} / ${fmtBig(s.total_blocks)} blocks  (${pctStr}%)`;
+
+  const tiles = [
+    tile("Blocks done", completed.toLocaleString(), "of " + fmtBig(s.total_blocks)),
+    tile("Candidates", fmtBig(s.total_candidates), "block size " + s.block_size),
+    tile("In flight", s.in_flight, "leased to workers"),
+    tile("Queue depth", s.requeue_len, "designated / reclaimed"),
+    tile("Frontier block", Number(s.contiguous_frontier_block).toLocaleString(),
+         "next fresh " + Number(s.next_block).toLocaleString()),
+    tile("Uptime", fmtDuration(s.up_secs), s.stop ? "STOPPED (hit)" : "running"),
+    tile("Hits", (s.hits ? s.hits.length : 0), s.stop ? "search halted" : "searching"),
+    tile("Key", s.key, "target card", true),
+  ];
+  $("tiles").innerHTML = tiles.join("");
+
+  const hits = s.hits || [];
+  if (hits.length === 0) {
+    $("hits-card").innerHTML = '<span class="empty">No hits yet.</span>';
+  } else {
+    let rows = hits.map((h) =>
+      `<tr><td>${h.index}</td><td>${h.passphrase}</td><td>${h.address}</td>` +
+      `<td>${h.wif}</td><td>${h.worker || ""}</td></tr>`).join("");
+    $("hits-card").outerHTML =
+      '<div class="card hit-card" id="hits-card"><table><thead><tr>' +
+      '<th>Index</th><th>Passphrase</th><th>Address</th><th>WIF</th><th>Worker</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+}
+
+async function poll() {
+  try {
+    const r = await fetch("api/status", { cache: "no-store" });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const s = await r.json();
+    render(s);
+    $("conn").className = "live";
+    $("conn").textContent = "live";
+  } catch (e) {
+    $("conn").className = "dead";
+    $("conn").textContent = "disconnected";
+  }
+}
+
+$("enq-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("enq-msg");
+  const start = $("enq-start").value.trim();
+  const count = $("enq-count").value.trim();
+  if (!/^\d+$/.test(start) || !/^\d+$/.test(count)) {
+    msg.className = "err"; msg.textContent = "Start and count must be whole numbers.";
+    return;
+  }
+  msg.className = ""; msg.textContent = "Queuing…";
+  try {
+    const r = await fetch("admin/enqueue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start, count }),
+    });
+    const j = await r.json();
+    if (r.ok && j.status === "ok") {
+      msg.className = "ok"; msg.textContent = "✓ " + j.message;
+      poll();
+    } else {
+      msg.className = "err"; msg.textContent = j.status || ("HTTP " + r.status);
+    }
+  } catch (e) {
+    msg.className = "err"; msg.textContent = "Request failed: " + e.message;
+  }
+});
+
+poll();
+setInterval(poll, 2000);
+</script>
+</body>
+</html>
