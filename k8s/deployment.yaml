@@ -1,0 +1,82 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ballet-coordinator
+  namespace: ballet
+  labels:
+    app: ballet
+    component: coordinator
+spec:
+  replicas: 1
+  # RWO Longhorn volume: one writer at a time. Recreate avoids two pods
+  # fighting over the ledger during a rollout.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ballet
+      component: coordinator
+  template:
+    metadata:
+      labels:
+        app: ballet
+        component: coordinator
+    spec:
+      # Published image is amd64-only; keep it off the arm64 nodes.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      # fsGroup grants the non-root 'ballet' user a supplementary group that
+      # owns the mounted volume, so it can write the ledger.
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: coordinator
+          image: ghcr.io/adamsih300u/ballet:latest
+          imagePullPolicy: Always
+          args:
+            - serve
+            - --bind=0.0.0.0:8099
+            - --state=/data/ballet.state.json
+            - --key=6PnQmAyBky9ZXJyZBv9QSGRUXkKh9HfnVsZWPn4YtcwoKy5vufUgfA3Ld7
+            - --pattern=dddY-****-****-****-****
+            - --charset=full
+            - --block-size=4096
+            - --lease-secs=900
+          env:
+            - name: BALLET_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ballet-secrets
+                  key: BALLET_ADMIN_TOKEN
+            - name: BALLET_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: ballet-secrets
+                  key: BALLET_TOKEN
+          ports:
+            - name: http
+              containerPort: 8099
+          livenessProbe:
+            tcpSocket:
+              port: 8099
+            initialDelaySeconds: 5
+            periodSeconds: 20
+          readinessProbe:
+            tcpSocket:
+              port: 8099
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: state
+              mountPath: /data
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: ballet-state

@@ -1,0 +1,16 @@
+apiVersion: projectcontour.io/v1
+kind: HTTPProxy
+metadata:
+  name: ballet
+  namespace: ballet
+spec:
+  virtualhost:
+    fqdn: ballet.pilbeams.net
+    # Wildcard cert in the `tls` namespace, usable here via the cluster's
+    # existing TLSCertificateDelegation (targetNamespaces: '*').
+    tls:
+      secretName: tls/pilbeams
+  routes:
+    - services:
+        - name: ballet
+          port: 8099

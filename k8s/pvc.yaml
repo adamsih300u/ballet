@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ballet-state
+  namespace: ballet
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # The ledger is a single small JSON file; 1Gi is wildly generous.
+  resources:
+    requests:
+      storage: 1Gi
+  # Leave storageClassName unset to use the cluster default StorageClass.
+  # Uncomment and set it if your default is not what you want here.
+  # storageClassName: local-path
