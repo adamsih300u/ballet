@@ -39,8 +39,9 @@ ballet bench    [--key <6P...>] [--count N] [--threads N]
 ballet search   [--key <6P...>] --pattern <PAT> [--charset full|observed|<chars>]
                 [--digits <chars>] [--start IDX] [--count N] [--threads N]
 ballet serve    [--key ...] [--pattern ...] [--charset ...] [--bind ADDR:PORT]
-                [--block-size N] [--lease-secs S] [--state FILE]
-                [--token <worker-secret>] [--admin-token <admin-password>] [--reset]
+                [--block-size N] [--order sequential|random] [--lease-secs S]
+                [--state FILE] [--token <worker-secret>]
+                [--admin-token <admin-password>] [--reset]
 ballet work     --server http://HOST:PORT [--token <worker-secret>] [--name NAME] [--threads N]
 ```
 
@@ -118,6 +119,27 @@ table, and a **"designate next blocks"** form: enter a candidate `start` index a
 a `count`, and those blocks jump to the front of the work queue, so the next
 workers to ask get that range before the sequential frontier. Blocks already
 finished, leased, or queued are skipped.
+
+## Block allocation order
+
+`--order sequential` (default) hands fresh blocks out front to back (0, 1, 2, ...).
+`--order random` hands out a uniformly random unclaimed block each time. Both
+modes still prefer reclaimed (dead-worker) blocks first and never double-hand a
+block that is done or leased, so coverage within the fleet stays disjoint either
+way, and the mode is purely how the *remaining* space is chosen.
+
+Order does not change the space fingerprint and is not stored in the ledger, so
+you can flip it on a restart without a reset. For a solo exhaustive search the
+expected time to a hit is identical. Random mode is cheap insurance for one case:
+if other searchers grind the same space in order, the untouched probability mass
+drifts into the space's tail, and random sampling puts you there instead of
+re-covering ground a sequential crowd has already eliminated. It is not a
+speedup; the lever that actually shrinks the odds is constraining the space.
+
+Note: in random mode the contiguous completion frontier rarely advances, so the
+ledger tracks finished blocks individually (`completed_above`). That set grows by
+one entry per completed block, which is negligible against a real Ballet space
+that is never meaningfully exhausted.
 
 The server speaks plain HTTP. Terminate TLS with your own HTTPS reverse proxy
 in front of it (Basic Auth over plain HTTP is only safe behind TLS).

@@ -4,3 +4,4 @@
 backups/
 .bastion-scratch/
 .env
+/dist

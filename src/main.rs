@@ -586,6 +586,9 @@ enum Cmd {
         /// Candidates per handed-out block.
         #[arg(long, default_value_t = 4096)]
         block_size: u128,
+        /// Order fresh blocks are handed out: "sequential" or "random".
+        #[arg(long, default_value = "sequential")]
+        order: Order,
         /// Seconds before an unreported block is reclaimed and re-handed.
         #[arg(long, default_value_t = 900)]
         lease_secs: u64,
@@ -665,6 +668,7 @@ fn main() {
             token,
             admin_token,
             reset,
+            order,
         } => cmd_serve(
             &key,
             &pattern,
@@ -677,6 +681,7 @@ fn main() {
             token,
             admin_token,
             reset,
+            order,
         ),
         Cmd::Work {
             server,
@@ -898,6 +903,23 @@ struct Snapshot {
     stop: bool,
 }
 
+/// Order in which fresh (never-handed) blocks are handed to workers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum Order {
+    /// Walk the space front to back (0,1,2,...). Deterministic and compact.
+    Sequential,
+    /// Hand out a uniformly random unclaimed block. Decorrelates our coverage
+    /// from any other party grinding the same space in order.
+    Random,
+}
+
+/// A uniformly random 128-bit value from the OS CSPRNG, for random allocation.
+fn rand_u128() -> u128 {
+    let mut buf = [0u8; 16];
+    getrandom::getrandom(&mut buf).expect("system RNG unavailable");
+    u128::from_le_bytes(buf)
+}
+
 // ---- Coordinator state ------------------------------------------------------
 
 struct Coord {
@@ -920,6 +942,7 @@ struct Coord {
     leases: HashMap<u128, Instant>,
     hits: Vec<Hit>,
     stop: bool,
+    order: Order,
     lease: Duration,
     state_path: String,
     started: Instant,
@@ -950,6 +973,47 @@ impl Coord {
         }
     }
 
+    /// Sequential frontier: walk next_block..total_blocks, skipping done/leased.
+    fn next_sequential(&mut self) -> Option<u128> {
+        while self.next_block < self.total_blocks {
+            let b = self.next_block;
+            self.next_block += 1;
+            if self.is_completed(b) || self.leases.contains_key(&b) {
+                continue;
+            }
+            return Some(b);
+        }
+        None
+    }
+
+    /// Random allocation: a few rejection draws are the fast path (the space is
+    /// astronomically sparse, so a collision is near-impossible); the linear
+    /// sweep is the correctness fallback that only bites once the space is
+    /// nearly full, which a real Ballet space never reaches.
+    fn next_random(&mut self) -> Option<u128> {
+        if self.total_blocks == 0 {
+            return None;
+        }
+        for _ in 0..64 {
+            let b = rand_u128() % self.total_blocks;
+            if self.is_completed(b) || self.leases.contains_key(&b) {
+                continue;
+            }
+            return Some(b);
+        }
+        let start = rand_u128() % self.total_blocks;
+        let mut off = 0u128;
+        while off < self.total_blocks {
+            let b = (start + off) % self.total_blocks;
+            off += 1;
+            if self.is_completed(b) || self.leases.contains_key(&b) {
+                continue;
+            }
+            return Some(b);
+        }
+        None
+    }
+
     fn claim(&mut self, worker: &str) -> ClaimResp {
         self.reclaim();
         if self.stop {
@@ -967,16 +1031,13 @@ impl Coord {
             block = Some(b);
             break;
         }
-        while block.is_none() && self.next_block < self.total_blocks {
-            let b = self.next_block;
-            self.next_block += 1;
-            // Skip ground an admin already pre-completed via an enqueued range, or
-            // that is currently leased out, so the sequential frontier never
-            // re-hands work that is done or in flight.
-            if self.is_completed(b) || self.leases.contains_key(&b) {
-                continue;
-            }
-            block = Some(b);
+        // Fresh ground: sequential frontier or a random unclaimed block. Both
+        // skip ground already done (incl. admin pre-completed ranges) or leased.
+        if block.is_none() {
+            block = match self.order {
+                Order::Sequential => self.next_sequential(),
+                Order::Random => self.next_random(),
+            };
         }
         match block {
             Some(b) => {
@@ -1227,6 +1288,8 @@ struct StatusResp<'a> {
     exclusions: Vec<String>,
     /// Total candidates skipped because they fall inside an exclusion.
     excluded_candidates: String,
+    /// Allocation order: "sequential" or "random".
+    order: &'static str,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1418,6 +1481,7 @@ fn cmd_serve(
     token: Option<String>,
     admin_token: Option<String>,
     reset: bool,
+    order: Order,
 ) {
     if block_size == 0 {
         eprintln!("block_size must be > 0");
@@ -1458,6 +1522,7 @@ fn cmd_serve(
         leases: HashMap::new(),
         hits,
         stop,
+        order,
         lease: Duration::from_secs(lease_secs),
         state_path: state.to_string(),
         started: now,
@@ -1498,6 +1563,7 @@ fn cmd_serve(
                     leases: HashMap::new(),
                     hits: snap.hits,
                     stop: snap.stop,
+                    order,
                     lease: Duration::from_secs(lease_secs),
                     state_path: state.to_string(),
                     started: now,
@@ -1563,6 +1629,13 @@ fn cmd_serve(
     println!("  fingerprint  : {}", coord.fingerprint);
     println!("  state file   : {state}");
     println!("  lease        : {lease_secs}s");
+    println!(
+        "  order        : {}",
+        match order {
+            Order::Sequential => "sequential (front to back)",
+            Order::Random => "random (uniform unclaimed block)",
+        }
+    );
     match &token {
         Some(_) => println!("  worker auth  : X-Ballet-Token required for /claim and /report"),
         None => println!(
@@ -1769,6 +1842,10 @@ fn status_resp(coord: &Coord) -> StatusResp<'_> {
             .iter()
             .fold(0u128, |a, p| a.saturating_add(p.total))
             .to_string(),
+        order: match coord.order {
+            Order::Sequential => "sequential",
+            Order::Random => "random",
+        },
     }
 }
 
@@ -2185,6 +2262,76 @@ mod tests {
         assert!(
             search_range(&k, &p, std::slice::from_ref(&excl), 0, 1, &stop2, |_| {}).is_none(),
             "excluded candidate must be skipped"
+        );
+    }
+
+    fn coord_for(order: Order, total_blocks: u128) -> Coord {
+        let now = Instant::now();
+        Coord {
+            fingerprint: String::new(),
+            key: String::new(),
+            pattern: String::new(),
+            charset: String::new(),
+            digits: String::new(),
+            block_size: 1,
+            total: total_blocks,
+            total_blocks,
+            next_block: 0,
+            requeue: VecDeque::new(),
+            completed_above: BTreeSet::new(),
+            contiguous: 0,
+            completed_total: 0,
+            exclusions: vec![],
+            leases: HashMap::new(),
+            hits: vec![],
+            stop: false,
+            order,
+            lease: Duration::from_secs(60),
+            state_path: String::new(),
+            started: now,
+            last_save: now,
+            last_backup: now,
+        }
+    }
+
+    // Drain the allocator the way the server does: hand out a fresh block, then
+    // "report" it done (drop the lease, mark completed). Returns blocks in the
+    // order they were handed out.
+    fn drain(order: Order, total_blocks: u128) -> Vec<u128> {
+        let mut c = coord_for(order, total_blocks);
+        let mut handed = Vec::new();
+        // Generous cap so a regression loops finitely instead of hanging the run.
+        for _ in 0..(total_blocks as usize * 8 + 16) {
+            let b = match c.order {
+                Order::Sequential => c.next_sequential(),
+                Order::Random => c.next_random(),
+            };
+            let Some(b) = b else { break };
+            c.leases.insert(b, Instant::now() + c.lease);
+            c.leases.remove(&b);
+            c.mark_completed(b);
+            handed.push(b);
+        }
+        handed
+    }
+
+    #[test]
+    fn sequential_covers_every_block_in_order() {
+        assert_eq!(drain(Order::Sequential, 10), (0u128..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn random_covers_every_block_exactly_once_and_terminates() {
+        let handed = drain(Order::Random, 64);
+        assert_eq!(handed.len(), 64, "must terminate after full coverage");
+        let uniq: BTreeSet<u128> = handed.iter().copied().collect();
+        assert_eq!(uniq.len(), 64, "no block handed twice");
+        assert_eq!(uniq, (0u128..64).collect(), "every block covered");
+        // A real shuffle is overwhelmingly unlikely to be the identity sequence.
+        assert_ne!(
+            handed,
+            (0u128..64).collect::<Vec<_>>(),
+            "random order should not be front-to-back"
         );
     }
 }
