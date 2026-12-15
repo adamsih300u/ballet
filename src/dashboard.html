@@ -37,8 +37,8 @@
   .tile .note { color: var(--muted); font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
   section { margin-top: 26px; }
   section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); margin: 0 0 12px; }
-  .bar-wrap { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px; height: 20px; overflow: hidden; }
-  .bar { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--good)); transition: width 0.6s ease; }
+  .cov { display: block; width: 100%; height: 22px; background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; }
+  .cov-legend { margin-top: 6px; color: var(--muted); font-size: 12px; }
   .bar-label { margin-top: 8px; color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }
@@ -79,7 +79,8 @@
 
   <section>
     <h2>Progress</h2>
-    <div class="bar-wrap"><div class="bar" id="bar"></div></div>
+    <canvas class="cov" id="cov" height="22"></canvas>
+    <div class="cov-legend" id="cov-legend">Each column is a slice of the key space, left to right; green marks ground already searched.</div>
     <div class="bar-label" id="bar-label">&mdash;</div>
   </section>
 
@@ -147,6 +148,28 @@ function fmtPct(pct) {
   const decimals = Math.min(100, 2 - exp); // 2 => 3 significant figures
   return pct.toFixed(decimals);
 }
+function drawCoverage(cov) {
+  const c = $("cov");
+  const ctx = c.getContext("2d");
+  // Match the backing store to the element's CSS pixel width for crisp columns.
+  const w = Math.max(1, Math.round(c.clientWidth || c.width));
+  const h = c.height;
+  if (c.width !== w) c.width = w;
+  ctx.clearRect(0, 0, w, h);
+  if (!cov || !cov.length) return;
+  const n = cov.length;
+  const cw = w / n;
+  for (let i = 0; i < n; i++) {
+    const f = cov[i];
+    if (!(f > 0)) continue;
+    // Any searched slice gets a visible floor; fuller slices read brighter. At
+    // the full space a slice holds astronomically many blocks, so a handful of
+    // finished ones would otherwise be invisible.
+    const alpha = Math.max(0.4, Math.min(1, f));
+    ctx.fillStyle = `rgba(53, 198, 107, ${alpha})`; // --good green
+    ctx.fillRect(i * cw, 0, Math.max(1, cw + 0.5), h);
+  }
+}
 function fmtDuration(secs) {
   secs = Math.floor(secs);
   const d = Math.floor(secs / 86400);
@@ -179,7 +202,12 @@ function render(s) {
   // Plain decimal only; the percentage is almost always microscopic.
   const pctStr = fmtPct(pct);
 
-  $("bar").style.width = Math.min(100, Math.max(pct, pct > 0 ? 0.4 : 0)) + "%";
+  drawCoverage(s.coverage);
+  const touched = (s.coverage || []).filter((f) => f > 0).length;
+  const segs = (s.coverage || []).length || 1;
+  $("cov-legend").textContent =
+    `Each column is a 1/${segs} slice of the key space, left to right; green marks ground already searched. ` +
+    `${touched} of ${segs} slices touched.`;
   $("bar-label").textContent =
     `${completed.toLocaleString()} / ${fmtBig(s.total_blocks)} blocks  (${pctStr}%)`;
 

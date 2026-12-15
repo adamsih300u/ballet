@@ -1290,6 +1290,9 @@ struct StatusResp<'a> {
     excluded_candidates: String,
     /// Allocation order: "sequential" or "random".
     order: &'static str,
+    /// Per-region completion (0.0..=1.0) across equal slices of the index space,
+    /// for the dashboard coverage strip. Shows *where* random work has landed.
+    coverage: Vec<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1914,7 +1917,63 @@ fn status_resp(coord: &Coord) -> StatusResp<'_> {
             .fold(0u128, |a, p| a.saturating_add(p.total))
             .to_string(),
         order: coord.order.as_str(),
+        coverage: coverage_buckets(coord, COVERAGE_BUCKETS),
     }
+}
+
+/// Number of slices in the dashboard coverage strip.
+const COVERAGE_BUCKETS: usize = 240;
+
+/// Coarse per-region completion for the dashboard coverage strip: `buckets` equal
+/// slices of the index space, each the fraction (0.0..=1.0) of its blocks that are
+/// done. Lets random-mode coverage show *where* work has landed instead of a
+/// misleading front-to-back fill. O(buckets + completed_above); the scattered set
+/// is small in practice because the contiguous frontier absorbs it as it advances.
+fn coverage_buckets(coord: &Coord, buckets: usize) -> Vec<f64> {
+    let mut out = vec![0f64; buckets];
+    let total = coord.total_blocks;
+    if total == 0 || buckets == 0 {
+        return out;
+    }
+    let bsize = total.div_ceil(buckets as u128).max(1);
+    let mut done = vec![0u128; buckets];
+
+    // Contiguous frontier [0, contiguous): whole buckets below it are fully done,
+    // with a partial count in the bucket straddling the frontier.
+    let c = coord.contiguous.min(total);
+    let full = ((c / bsize) as usize).min(buckets);
+    for d in done.iter_mut().take(full) {
+        *d = bsize;
+    }
+    if full < buckets {
+        let edge_start = full as u128 * bsize;
+        if c > edge_start {
+            done[full] += c - edge_start;
+        }
+    }
+
+    // Scattered completed blocks above the frontier: one block each. The ledger
+    // invariant keeps these >= contiguous, so they never double-count the region
+    // above.
+    for &b in &coord.completed_above {
+        if b < total {
+            let idx = ((b / bsize) as usize).min(buckets - 1);
+            done[idx] += 1;
+        }
+    }
+
+    // Normalise by each bucket's true size (the last bucket may be short).
+    for (i, slot) in out.iter_mut().enumerate() {
+        let start = i as u128 * bsize;
+        if start >= total {
+            break;
+        }
+        let size = (start + bsize).min(total) - start;
+        if size > 0 {
+            *slot = (done[i].min(size) as f64) / (size as f64);
+        }
+    }
+    out
 }
 
 // ---- Worker client ----------------------------------------------------------
@@ -2420,5 +2479,28 @@ mod tests {
             Order::parse(Order::Sequential.as_str()),
             Some(Order::Sequential)
         );
+    }
+
+    #[test]
+    fn coverage_marks_contiguous_and_scattered_slices() {
+        // 10 blocks, 10 buckets => one block per bucket.
+        let mut c = coord_for(Order::Random, 10);
+        c.contiguous = 4; // blocks 0..4 fully done
+        c.completed_above = [6u128, 9].into_iter().collect();
+        let cov = coverage_buckets(&c, 10);
+        assert_eq!(cov.len(), 10);
+        for (i, f) in cov.iter().enumerate().take(4) {
+            assert_eq!(*f, 1.0, "contiguous slice {i} must be full");
+        }
+        assert_eq!(cov[4], 0.0, "frontier edge not yet reached");
+        assert_eq!(cov[5], 0.0, "untouched slice stays empty");
+        assert_eq!(cov[6], 1.0, "scattered block lights its slice");
+        assert_eq!(cov[9], 1.0, "scattered block lights its slice");
+        // Fewer buckets than blocks: coarse aggregation stays in range.
+        let coarse = coverage_buckets(&c, 2);
+        assert_eq!(coarse.len(), 2);
+        for f in coarse {
+            assert!((0.0..=1.0).contains(&f), "fraction must stay in 0..=1");
+        }
     }
 }
