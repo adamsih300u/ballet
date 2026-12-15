@@ -1,4 +1,6 @@
 /target
 *.state.json
 *.state.json.tmp
+backups/
+.bastion-scratch/
 .env

@@ -15,10 +15,10 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecrypt, KeyInit};
@@ -43,6 +43,66 @@ const CHARSET_FULL: &str = "0123456789ABCDEFGHJKLMNPQRSTVWXYZ";
 /// The 23 characters actually observed across the two known Ballet passphrases.
 const CHARSET_OBSERVED: &str = "012345789BCDEKLMPRTVWXY";
 const DIGITS: &str = "0123456789";
+
+/// Automatic in-volume ledger backups: cadence and how many timestamped copies to
+/// retain. Fixed (no operator knob) to keep the serve surface minimal; the files
+/// are tiny and rotate, so 48 half-hourly copies cover a full day of history.
+const BACKUP_INTERVAL: Duration = Duration::from_secs(1800);
+const BACKUP_KEEP: usize = 48;
+
+/// Keep only the newest `keep` rotated backups matching `<prefix>.<ts>.bak` in
+/// `dir`. The unix-second timestamp is fixed-width through the next ~260 years, so
+/// a lexical sort is chronological.
+fn rotate_backups(dir: &Path, prefix: &str, keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut baks: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.starts_with(prefix) && n.ends_with(".bak"))
+                .unwrap_or(false)
+        })
+        .collect();
+    baks.sort();
+    if baks.len() > keep {
+        for p in &baks[..baks.len() - keep] {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// The backups directory beside a state file (`<dir>/backups`), falling back to a
+/// relative `backups/` when the state path has no parent.
+fn backups_dir(state: &Path) -> PathBuf {
+    state
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("backups"))
+        .unwrap_or_else(|| PathBuf::from("backups"))
+}
+
+/// Copy a pre-widen ledger verbatim into the backups dir so it is never lost when
+/// the live state file is overwritten by the wider space. Named without a `.bak`
+/// suffix so routine rotation leaves it in place.
+fn stash_prewiden(state: &str, raw: &str) {
+    let sp = Path::new(state);
+    let dir = backups_dir(sp);
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let fname = sp
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ballet.state.json");
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = fs::write(dir.join(format!("{fname}.prewiden.{ts}.json")), raw);
+}
 
 // ---- Hash helpers ----------------------------------------------------------
 
@@ -297,6 +357,60 @@ impl Pattern {
             }
         }
     }
+
+    /// True when `buf` (a candidate rendered against a pattern with the SAME slot
+    /// layout as this one) is a member of this pattern's space: every literal slot
+    /// matches its byte and every wild slot's byte is in that slot's class. This is
+    /// how a worker decides a candidate lies inside an already-completed subspace
+    /// and can be skipped without any (expensive) crypto.
+    fn contains(&self, buf: &[u8]) -> bool {
+        if buf.len() != self.slots.len() {
+            return false;
+        }
+        for (pos, slot) in self.slots.iter().enumerate() {
+            let ok = match slot {
+                Slot::Literal(b) => buf[pos] == *b,
+                Slot::Wild(v) => v.contains(&buf[pos]),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The set of bytes a single slot admits, as a 256-wide membership table.
+fn slot_allowed(slot: &Slot) -> [bool; 256] {
+    let mut m = [false; 256];
+    match slot {
+        Slot::Literal(b) => m[*b as usize] = true,
+        Slot::Wild(v) => {
+            for &b in v {
+                m[b as usize] = true;
+            }
+        }
+    }
+    m
+}
+
+/// True when every candidate of `old` is also a candidate of `new`: identical slot
+/// layout, and each slot of `old` admits only bytes `new` also admits. This is the
+/// definition of a *legal widening* (e.g. `dddY` -> `***Y`): the narrower space is
+/// a strict subset, so its fully-searched ground can be carried forward untouched.
+fn is_subset(old: &Pattern, new: &Pattern) -> bool {
+    if old.slots.len() != new.slots.len() {
+        return false;
+    }
+    for (o, n) in old.slots.iter().zip(new.slots.iter()) {
+        let (om, nm) = (slot_allowed(o), slot_allowed(n));
+        for b in 0..256 {
+            if om[b] && !nm[b] {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn resolve_charset(name: &str) -> String {
@@ -312,6 +426,29 @@ fn resolve_charset(name: &str) -> String {
 fn space_fingerprint(key: &str, pattern: &str, charset: &str, digits: &str) -> String {
     let blob = format!("{key}\n{pattern}\n{charset}\n{digits}");
     hex::encode(&sha256(blob.as_bytes())[0..16])
+}
+
+/// A fully-searched subspace carried forward across a widening. `charset` and
+/// `digits` are stored already-resolved (the literal alphabets), so an exclusion
+/// compiles back to exactly the pattern that was ground, independent of charset
+/// name aliases. Workers skip any candidate that is a member of any exclusion.
+#[derive(Clone, Serialize, Deserialize)]
+struct SpaceDef {
+    pattern: String,
+    charset: String,
+    digits: String,
+}
+
+impl SpaceDef {
+    fn compile(&self) -> Result<Pattern, String> {
+        Pattern::compile(&self.pattern, &self.charset, &self.digits)
+    }
+}
+
+/// Compile a list of exclusion definitions, silently dropping any that no longer
+/// compile (defensive against a hand-edited state file).
+fn compile_exclusions(defs: &[SpaceDef]) -> Vec<Pattern> {
+    defs.iter().filter_map(|d| d.compile().ok()).collect()
 }
 
 // ---- Shared hit record ------------------------------------------------------
@@ -334,6 +471,7 @@ struct Hit {
 fn search_range<F: FnMut(u128)>(
     k: &EcKey,
     pat: &Pattern,
+    exclusions: &[Pattern],
     start: u128,
     end: u128,
     stop: &AtomicBool,
@@ -351,6 +489,13 @@ fn search_range<F: FnMut(u128)>(
             }
             let mut buf = vec![0u8; slot_len];
             pat.render(idx, &mut buf);
+            // Skip candidates that fall inside an already-fully-searched subspace
+            // carried forward from a narrower space. The per-slot membership test
+            // is cheap and runs before any crypto, so excluded ground costs almost
+            // nothing instead of a full (expensive) passphrase trial.
+            if !exclusions.is_empty() && exclusions.iter().any(|e| e.contains(&buf)) {
+                return;
+            }
             if let Some(pk) = k.try_passphrase(&buf) {
                 stop.store(true, Ordering::Relaxed);
                 let pass = String::from_utf8_lossy(&buf).to_string();
@@ -622,7 +767,7 @@ fn cmd_search(key: &str, pattern: &str, charset: &str, digits: &str, start: u128
     let t0 = Instant::now();
     let stop = AtomicBool::new(false);
 
-    let hit = search_range(&k, &pat, start, end, &stop, |delta| {
+    let hit = search_range(&k, &pat, &[], start, end, &stop, |delta| {
         let n = done.fetch_add(delta as u64, Ordering::Relaxed) + delta as u64;
         let dt = t0.elapsed().as_secs_f64();
         let rate = n as f64 / dt.max(1e-9);
@@ -698,6 +843,11 @@ struct ClaimResp {
     digits: String,
     #[serde(default)]
     fingerprint: String,
+    /// Subspaces already fully searched (carried forward from a narrower space).
+    /// A worker skips any candidate that is a member of any of these. Defaulted so
+    /// that older workers/coordinators remain wire-compatible.
+    #[serde(default)]
+    exclusions: Vec<SpaceDef>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -742,6 +892,8 @@ struct Snapshot {
     contiguous: String,
     completed_above: Vec<String>,
     completed_total: String,
+    #[serde(default)]
+    exclusions: Vec<SpaceDef>,
     hits: Vec<Hit>,
     stop: bool,
 }
@@ -762,6 +914,9 @@ struct Coord {
     completed_above: BTreeSet<u128>,
     contiguous: u128,
     completed_total: u128,
+    /// Fully-searched subspaces carried forward across widenings, handed to every
+    /// worker so already-cleared ground is skipped instead of re-ground.
+    exclusions: Vec<SpaceDef>,
     leases: HashMap<u128, Instant>,
     hits: Vec<Hit>,
     stop: bool,
@@ -769,6 +924,7 @@ struct Coord {
     state_path: String,
     started: Instant,
     last_save: Instant,
+    last_backup: Instant,
 }
 
 impl Coord {
@@ -838,6 +994,7 @@ impl Coord {
                     charset: self.charset.clone(),
                     digits: self.digits.clone(),
                     fingerprint: self.fingerprint.clone(),
+                    exclusions: self.exclusions.clone(),
                 }
             }
             None => {
@@ -955,6 +1112,7 @@ impl Coord {
             contiguous: self.contiguous.to_string(),
             completed_above: self.completed_above.iter().map(|b| b.to_string()).collect(),
             completed_total: self.completed_total.to_string(),
+            exclusions: self.exclusions.clone(),
             hits: self.hits.clone(),
             stop: self.stop,
         }
@@ -974,6 +1132,42 @@ impl Coord {
     fn maybe_save(&mut self) {
         if self.last_save.elapsed() >= Duration::from_secs(3) {
             self.save();
+        }
+    }
+
+    /// Write a timestamped, rotated copy of the ledger into a `backups/` directory
+    /// beside the state file, no more often than every BACKUP_INTERVAL. This guards
+    /// against a logical corruption of the live file; the atomic tmp+rename of
+    /// `save` already guards against torn writes. Off-box backup is the operator's
+    /// job via GET /api/state (see README).
+    fn maybe_backup(&mut self) {
+        if self.last_backup.elapsed() >= BACKUP_INTERVAL {
+            self.backup();
+        }
+    }
+
+    fn backup(&mut self) {
+        self.last_backup = Instant::now();
+        let state = Path::new(&self.state_path);
+        let dir = backups_dir(state);
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let fname = state
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ballet.state.json");
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // Snapshot the authoritative in-memory ledger rather than copying the file.
+        let snap = self.to_snapshot();
+        if let Ok(j) = serde_json::to_string_pretty(&snap) {
+            let out = dir.join(format!("{fname}.{ts}.bak"));
+            if fs::write(&out, j).is_ok() {
+                rotate_backups(&dir, fname, BACKUP_KEEP);
+            }
         }
     }
 
@@ -1007,6 +1201,7 @@ fn default_resp() -> ClaimResp {
         charset: String::new(),
         digits: String::new(),
         fingerprint: String::new(),
+        exclusions: Vec::new(),
     }
 }
 
@@ -1028,6 +1223,10 @@ struct StatusResp<'a> {
     charset_len: usize,
     next_block: String,
     requeue_len: usize,
+    /// Patterns of fully-searched subspaces carried forward and skipped.
+    exclusions: Vec<String>,
+    /// Total candidates skipped because they fall inside an exclusion.
+    excluded_candidates: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1131,6 +1330,81 @@ fn dashboard_html() -> &'static str {
     include_str!("dashboard.html")
 }
 
+/// How an existing state file relates to the space the coordinator is now asked to
+/// serve. Decided purely from the snapshot and the new space definition so it can be
+/// unit-tested without a server.
+enum Relation {
+    /// Same space: resume the ledger as-is.
+    Resume,
+    /// The new space is a legal widening of a *fully completed* older space; carry
+    /// the old space forward as this exclusion and start the wider space fresh
+    /// (minus the excluded ground). Keeps prior exclusions and hits.
+    Broaden(SpaceDef),
+    /// The transition is unsafe to auto-handle; the operator must pass --reset.
+    Refuse(String),
+}
+
+fn classify_state(
+    snap: &Snapshot,
+    key: &str,
+    cs_new: &str,
+    pattern_new: &str,
+    digits_new: &str,
+    new_fp: &str,
+) -> Relation {
+    if snap.fingerprint == new_fp {
+        return Relation::Resume;
+    }
+    if snap.key != key {
+        return Relation::Refuse(format!(
+            "state file is for a different key\n  file key : {}\n  this key : {key}\nPass --reset to discard it.",
+            snap.key
+        ));
+    }
+    let old_pat = match Pattern::compile(&snap.pattern, &snap.charset, &snap.digits) {
+        Ok(p) => p,
+        Err(e) => {
+            return Relation::Refuse(format!(
+                "state file's own pattern no longer compiles ({e}); pass --reset."
+            ))
+        }
+    };
+    let new_pat = match Pattern::compile(pattern_new, cs_new, digits_new) {
+        Ok(p) => p,
+        Err(e) => return Relation::Refuse(format!("pattern error: {e}")),
+    };
+    if !is_subset(&old_pat, &new_pat) {
+        return Relation::Refuse(format!(
+            "the new space is NOT a widening of the saved one (different key/pattern/charset/digits, or a narrowing)\n  file pattern : {} (charset {} chars, digits {})\n  this pattern : {pattern_new} (charset {} chars, digits {})\nResuming would be unsafe. Pass --reset to start the new space clean.",
+            snap.pattern,
+            snap.charset.chars().count(),
+            snap.digits,
+            cs_new.chars().count(),
+            digits_new,
+        ));
+    }
+    // Legal widening, but we can only carry it forward losslessly if the narrower
+    // space was FULLY searched. Partial progress cannot be remapped onto the wider
+    // index space cheaply, so we refuse rather than silently redo or lose track.
+    let completed: u128 = snap.completed_total.parse().unwrap_or(0);
+    let total_blocks: u128 = snap.total_blocks.parse().unwrap_or(0);
+    if total_blocks == 0 || completed < total_blocks {
+        let pct = if total_blocks > 0 {
+            (completed as f64 / total_blocks as f64) * 100.0
+        } else {
+            0.0
+        };
+        return Relation::Refuse(format!(
+            "the saved narrower space is only {completed}/{total_blocks} blocks ({pct:.4}%) searched, so widening now would lose track of its partial progress.\nFinish the narrower space first, then widen, or pass --reset to start the wider space clean."
+        ));
+    }
+    Relation::Broaden(SpaceDef {
+        pattern: snap.pattern.clone(),
+        charset: snap.charset.clone(),
+        digits: snap.digits.clone(),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     key: &str,
@@ -1166,6 +1440,30 @@ fn cmd_serve(
     let total_blocks = total.div_ceil(block_size);
 
     let now = Instant::now();
+    let fresh = |exclusions: Vec<SpaceDef>, hits: Vec<Hit>, stop: bool| Coord {
+        fingerprint: fingerprint.clone(),
+        key: key.to_string(),
+        pattern: pattern.to_string(),
+        charset: cs.clone(),
+        digits: digits.to_string(),
+        block_size,
+        total,
+        total_blocks,
+        next_block: 0,
+        requeue: VecDeque::new(),
+        completed_above: BTreeSet::new(),
+        contiguous: 0,
+        completed_total: 0,
+        exclusions,
+        leases: HashMap::new(),
+        hits,
+        stop,
+        lease: Duration::from_secs(lease_secs),
+        state_path: state.to_string(),
+        started: now,
+        last_save: now,
+        last_backup: now,
+    };
     let mut coord = if Path::new(state).exists() && !reset {
         let raw = fs::read_to_string(state).unwrap_or_default();
         let snap: Snapshot = match serde_json::from_str(&raw) {
@@ -1175,63 +1473,74 @@ fn cmd_serve(
                 std::process::exit(2);
             }
         };
-        if snap.fingerprint != fingerprint {
-            eprintln!(
-                "error: state file {state} is for a different space\n  file fingerprint : {}\n  this fingerprint : {}\nPass --reset to discard it, or match the original key/pattern/charset/digits.",
-                snap.fingerprint, fingerprint
-            );
-            std::process::exit(2);
-        }
-        eprintln!("resuming from {state}");
-        Coord {
-            fingerprint,
-            key: snap.key,
-            pattern: snap.pattern,
-            charset: snap.charset,
-            digits: snap.digits,
-            block_size: snap.block_size.parse().unwrap_or(block_size),
-            total: snap.total.parse().unwrap_or(total),
-            total_blocks: snap.total_blocks.parse().unwrap_or(total_blocks),
-            next_block: snap.next_block.parse().unwrap_or(0),
-            requeue: snap.requeue.iter().filter_map(|s| s.parse().ok()).collect(),
-            completed_above: snap
-                .completed_above
-                .iter()
-                .filter_map(|s| s.parse().ok())
-                .collect(),
-            contiguous: snap.contiguous.parse().unwrap_or(0),
-            completed_total: snap.completed_total.parse().unwrap_or(0),
-            leases: HashMap::new(),
-            hits: snap.hits,
-            stop: snap.stop,
-            lease: Duration::from_secs(lease_secs),
-            state_path: state.to_string(),
-            started: now,
-            last_save: now,
+        match classify_state(&snap, key, &cs, pattern, digits, &fingerprint) {
+            Relation::Resume => {
+                eprintln!("resuming from {state}");
+                Coord {
+                    fingerprint: fingerprint.clone(),
+                    key: snap.key,
+                    pattern: snap.pattern,
+                    charset: snap.charset,
+                    digits: snap.digits,
+                    block_size: snap.block_size.parse().unwrap_or(block_size),
+                    total: snap.total.parse().unwrap_or(total),
+                    total_blocks: snap.total_blocks.parse().unwrap_or(total_blocks),
+                    next_block: snap.next_block.parse().unwrap_or(0),
+                    requeue: snap.requeue.iter().filter_map(|s| s.parse().ok()).collect(),
+                    completed_above: snap
+                        .completed_above
+                        .iter()
+                        .filter_map(|s| s.parse().ok())
+                        .collect(),
+                    contiguous: snap.contiguous.parse().unwrap_or(0),
+                    completed_total: snap.completed_total.parse().unwrap_or(0),
+                    exclusions: snap.exclusions,
+                    leases: HashMap::new(),
+                    hits: snap.hits,
+                    stop: snap.stop,
+                    lease: Duration::from_secs(lease_secs),
+                    state_path: state.to_string(),
+                    started: now,
+                    last_save: now,
+                    last_backup: now,
+                }
+            }
+            Relation::Broaden(new_excl) => {
+                // Durably stash the pre-widen ledger before we overwrite the live
+                // file with the fresh wider space. Its block detail is otherwise
+                // folded into the exclusion, but keep the raw just in case.
+                stash_prewiden(state, &raw);
+                // Carry prior exclusions still within the new space, drop any the
+                // new (whole old space) exclusion already subsumes, then add it.
+                let new_pat = new_excl.compile().ok();
+                let mut exclusions: Vec<SpaceDef> = snap
+                    .exclusions
+                    .into_iter()
+                    .filter(|d| match (d.compile().ok(), &new_pat) {
+                        (Some(dp), Some(np)) => !is_subset(&dp, np),
+                        _ => true,
+                    })
+                    .collect();
+                exclusions.push(new_excl.clone());
+                let excluded = compile_exclusions(&exclusions)
+                    .iter()
+                    .fold(0u128, |a, p| a.saturating_add(p.total));
+                eprintln!(
+                    "WIDENING: saved space '{}' was fully searched; carrying it forward as a completed exclusion (no reset).\n  new space  : {pattern}\n  exclusions : {} subspace(s), {excluded} candidate(s) will be skipped",
+                    new_excl.pattern,
+                    exclusions.len()
+                );
+                let mut c = fresh(exclusions, snap.hits, snap.stop);
+                c.save(); // persist the widened state + carried exclusions at once
+                c
+            }
+            Relation::Refuse(msg) => {
+                eprintln!("error: {msg}");
+                std::process::exit(2);
+            }
         }
     } else {
-        Coord {
-            fingerprint,
-            key: key.to_string(),
-            pattern: pattern.to_string(),
-            charset: cs.clone(),
-            digits: digits.to_string(),
-            block_size,
-            total,
-            total_blocks,
-            next_block: 0,
-            requeue: VecDeque::new(),
-            completed_above: BTreeSet::new(),
-            contiguous: 0,
-            completed_total: 0,
-            leases: HashMap::new(),
-            hits: Vec::new(),
-            stop: false,
-            lease: Duration::from_secs(lease_secs),
-            state_path: state.to_string(),
-            started: now,
-            last_save: now,
-        }
+        fresh(Vec::new(), Vec::new(), false)
     };
 
     // Treat an empty string (e.g. an unset env var passed through) as "not set".
@@ -1277,9 +1586,10 @@ fn cmd_serve(
                 handle_request(request, &mut coord, &token, &admin_token);
             }
             Ok(None) => {
-                // Idle tick: reclaim dead leases, checkpoint, show progress.
+                // Idle tick: reclaim dead leases, checkpoint, rotate a backup, show progress.
                 coord.reclaim();
                 coord.save();
+                coord.maybe_backup();
                 eprint!("\r{}        ", coord.status_line());
             }
             Err(e) => {
@@ -1302,8 +1612,11 @@ fn handle_request(
     let is_post = request.method() == &tiny_http::Method::Post;
 
     let is_worker_route = path == "/claim" || path == "/report";
-    let is_admin_route =
-        path == "/" || path == "/status" || path == "/api/status" || path == "/admin/enqueue";
+    let is_admin_route = path == "/"
+        || path == "/status"
+        || path == "/api/status"
+        || path == "/api/state"
+        || path == "/admin/enqueue";
 
     // --- Worker endpoints: guarded by the shared worker token (if set) ---------
     if is_worker_route {
@@ -1366,6 +1679,27 @@ fn handle_request(
             (false, "/status") | (false, "/api/status") => {
                 let out = serde_json::to_string_pretty(&status_resp(coord)).unwrap_or_default();
                 respond_json(request, 200, out);
+            }
+            (false, "/api/state") => {
+                // The full authoritative ledger, for off-box backup:
+                //   curl -u admin:PW https://host/api/state > backup.json
+                let out = serde_json::to_string_pretty(&coord.to_snapshot()).unwrap_or_default();
+                let hdr = tiny_http::Header::from_bytes(
+                    &b"Content-Disposition"[..],
+                    &b"attachment; filename=\"ballet.state.json\""[..],
+                )
+                .expect("static header");
+                let resp = tiny_http::Response::from_string(out)
+                    .with_status_code(200)
+                    .with_header(
+                        tiny_http::Header::from_bytes(
+                            &b"Content-Type"[..],
+                            &b"application/json"[..],
+                        )
+                        .expect("static header"),
+                    )
+                    .with_header(hdr);
+                let _ = request.respond(resp);
             }
             (true, "/admin/enqueue") => {
                 let mut body = String::new();
@@ -1430,6 +1764,11 @@ fn status_resp(coord: &Coord) -> StatusResp<'_> {
         charset_len: coord.charset.chars().count(),
         next_block: coord.next_block.to_string(),
         requeue_len: coord.requeue.len(),
+        exclusions: coord.exclusions.iter().map(|d| d.pattern.clone()).collect(),
+        excluded_candidates: compile_exclusions(&coord.exclusions)
+            .iter()
+            .fold(0u128, |a, p| a.saturating_add(p.total))
+            .to_string(),
     }
 }
 
@@ -1533,6 +1872,10 @@ fn cmd_work(server: &str, name: &str, token: Option<String>) {
                 return;
             }
         };
+        // Fully-searched subspaces the coordinator says to skip. Members are
+        // bypassed before any crypto; if a definition is malformed we simply don't
+        // skip it (correct, just not optimized), so dropping it is safe.
+        let exclusions = compile_exclusions(&claim.exclusions);
         let start: u128 = claim.start.parse().unwrap_or(0);
         let count: u128 = claim.count.parse().unwrap_or(0);
         let end = start + count;
@@ -1540,7 +1883,7 @@ fn cmd_work(server: &str, name: &str, token: Option<String>) {
         // --- grind the block ---
         let stop = AtomicBool::new(false);
         let t0 = Instant::now();
-        let hit = search_range(&k, &pat, start, end, &stop, |_| {});
+        let hit = search_range(&k, &pat, &exclusions, start, end, &stop, |_| {});
         let dt = t0.elapsed().as_secs_f64();
         let rate = count as f64 / dt.max(1e-9);
         eprint!(
@@ -1713,5 +2056,135 @@ fn selftest() {
     } else {
         println!("SELFTEST: FAILED");
         std::process::exit(1);
+    }
+}
+
+// ---- Unit tests -------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pat(p: &str) -> Pattern {
+        Pattern::compile(p, CHARSET_FULL, DIGITS).unwrap()
+    }
+
+    #[test]
+    fn contains_matches_only_members() {
+        let p = pat("dddY-****-****-****-****");
+        let mut buf = vec![0u8; p.slots.len()];
+        p.render(0, &mut buf);
+        assert!(p.contains(&buf));
+        // A letter in a digit slot is not a member.
+        buf[0] = b'A';
+        assert!(!p.contains(&buf));
+        // Wrong length is never a member.
+        assert!(!p.contains(&buf[..buf.len() - 1]));
+    }
+
+    #[test]
+    fn subset_detects_widening() {
+        let narrow = pat("dddY-****-****-****-****");
+        let wide = pat("***Y-****-****-****-****");
+        assert!(is_subset(&narrow, &wide));
+        assert!(!is_subset(&wide, &narrow)); // narrowing is not a subset
+                                             // A different fixed group char is not a widening in either direction.
+        let other = pat("dddZ-****-****-****-****");
+        assert!(!is_subset(&narrow, &other));
+        assert!(!is_subset(&other, &narrow));
+        // Different slot counts are incomparable.
+        assert!(!is_subset(&pat("dd"), &pat("ddd")));
+    }
+
+    fn snap_for(pattern: &str, completed: u128, total_blocks: u128) -> Snapshot {
+        let cs = resolve_charset("full");
+        Snapshot {
+            fingerprint: space_fingerprint(KEY_9926, pattern, &cs, DIGITS),
+            key: KEY_9926.to_string(),
+            pattern: pattern.to_string(),
+            charset: cs,
+            digits: DIGITS.to_string(),
+            block_size: "4096".into(),
+            total: "0".into(),
+            total_blocks: total_blocks.to_string(),
+            next_block: "0".into(),
+            requeue: vec![],
+            contiguous: total_blocks.to_string(),
+            completed_above: vec![],
+            completed_total: completed.to_string(),
+            exclusions: vec![],
+            hits: vec![],
+            stop: false,
+        }
+    }
+
+    #[test]
+    fn classify_resumes_same_space() {
+        let cs = resolve_charset("full");
+        let p = "dddY-****-****-****-****";
+        let snap = snap_for(p, 10, 10);
+        let fp = space_fingerprint(KEY_9926, p, &cs, DIGITS);
+        assert!(matches!(
+            classify_state(&snap, KEY_9926, &cs, p, DIGITS, &fp),
+            Relation::Resume
+        ));
+    }
+
+    #[test]
+    fn classify_broadens_when_fully_done() {
+        let cs = resolve_charset("full");
+        let snap = snap_for("dddY-****-****-****-****", 10, 10);
+        let new = "***Y-****-****-****-****";
+        let fp = space_fingerprint(KEY_9926, new, &cs, DIGITS);
+        match classify_state(&snap, KEY_9926, &cs, new, DIGITS, &fp) {
+            Relation::Broaden(def) => assert_eq!(def.pattern, "dddY-****-****-****-****"),
+            _ => panic!("expected Broaden for a fully-searched widening"),
+        }
+    }
+
+    #[test]
+    fn classify_refuses_partial_widen() {
+        let cs = resolve_charset("full");
+        let snap = snap_for("dddY-****-****-****-****", 3, 10); // only partly done
+        let new = "***Y-****-****-****-****";
+        let fp = space_fingerprint(KEY_9926, new, &cs, DIGITS);
+        assert!(matches!(
+            classify_state(&snap, KEY_9926, &cs, new, DIGITS, &fp),
+            Relation::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn classify_refuses_non_widening() {
+        let cs = resolve_charset("full");
+        let snap = snap_for("dddY-****-****-****-****", 10, 10);
+        let new = "dddZ-****-****-****-****"; // not a subset
+        let fp = space_fingerprint(KEY_9926, new, &cs, DIGITS);
+        assert!(matches!(
+            classify_state(&snap, KEY_9926, &cs, new, DIGITS, &fp),
+            Relation::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn worker_skips_excluded_candidate() {
+        // A one-candidate literal space that is exactly the solved card passphrase.
+        let pass = "335Y-K745-C8WT-4D2W-80WP";
+        let k = EcKey::parse(KEY_7448).unwrap();
+        let p = pat(pass);
+        assert_eq!(p.total, 1);
+        // Open space: the hit is found.
+        let stop = AtomicBool::new(false);
+        assert!(
+            search_range(&k, &p, &[], 0, 1, &stop, |_| {}).is_some(),
+            "solved card must decrypt when not excluded"
+        );
+        // Same candidate under an exclusion: skipped before crypto, so no hit.
+        let excl = pat(pass);
+        let stop2 = AtomicBool::new(false);
+        assert!(
+            search_range(&k, &p, std::slice::from_ref(&excl), 0, 1, &stop2, |_| {}).is_none(),
+            "excluded candidate must be skipped"
+        );
     }
 }

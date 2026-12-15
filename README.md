@@ -122,6 +122,47 @@ finished, leased, or queued are skipped.
 The server speaks plain HTTP. Terminate TLS with your own HTTPS reverse proxy
 in front of it (Basic Auth over plain HTTP is only safe behind TLS).
 
+## Widening the space without losing work
+
+The ledger is fingerprinted to its exact space (key + pattern + charset + digits),
+so a worker can never grind against the wrong definition. Changing the pattern
+therefore changes the fingerprint. Normally that forces `--reset`, but there is one
+transition handled losslessly: **widening a space you have fully searched.**
+
+If the saved space is a strict subset of the new one (same key, same slot layout,
+every old slot's characters still allowed) and it was searched to completion, then
+restarting `serve` with the wider pattern is recognized as a *widening*. The old
+space is carried forward as a **completed exclusion** instead of being reset:
+
+```
+# finished 'dddY-****-****-****-****' and found nothing? open the first group up:
+ballet serve --pattern '***Y-****-****-****-****' --state ballet.state.json ...
+# -> "WIDENING: saved space '...' was fully searched; carrying it forward
+#     as a completed exclusion (no reset)."
+```
+
+Workers are handed the exclusions and **skip** any candidate that falls inside one,
+before any crypto, so already-cleared ground is never re-ground. The dashboard shows
+the carried subspaces and the total candidates skipped.
+
+Two guards keep this honest: a **partial** space is refused (its progress can't be
+remapped onto the wider index space, so finish it or pass `--reset`), and a
+**narrowing** or a different key is refused (that genuinely invalidates the ledger).
+
+## Backing up the ledger
+
+The state file is written atomically (temp + rename), and the coordinator also keeps
+a rotating set of timestamped snapshots under a `backups/` directory beside it
+(half-hourly, last 48 kept), plus a one-off `*.prewiden.*` copy taken before any
+widening. For an **off-box** backup, pull the live ledger over the admin lock:
+
+```
+curl -u admin:$BALLET_ADMIN_TOKEN https://your-host/api/state > ballet.state.backup.json
+```
+
+Run that from cron on another machine for durable, off-volume history. To restore,
+drop the file in as the `--state` path and start `serve`.
+
 ## Deploy with Docker
 
 ```

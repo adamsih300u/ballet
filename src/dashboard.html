@@ -144,7 +144,12 @@ function tile(label, value, note, small) {
 }
 
 function render(s) {
-  $("pattern").textContent = s.pattern + "   ·   charset " + s.charset_len + " chars";
+  const excl = s.exclusions || [];
+  const exclNote = excl.length
+    ? "   ·   " + excl.length + " completed subspace" + (excl.length > 1 ? "s" : "") +
+      " skipped (" + excl.join(", ") + ")"
+    : "";
+  $("pattern").textContent = s.pattern + "   ·   charset " + s.charset_len + " chars" + exclNote;
   const completed = Number(s.completed_blocks);
   const totalBlocks = Number(s.total_blocks);
   const pct = totalBlocks > 0 ? (completed / totalBlocks) * 100 : 0;
@@ -164,6 +169,8 @@ function render(s) {
          "next fresh " + Number(s.next_block).toLocaleString()),
     tile("Uptime", fmtDuration(s.up_secs), s.stop ? "STOPPED (hit)" : "running"),
     tile("Hits", (s.hits ? s.hits.length : 0), s.stop ? "search halted" : "searching"),
+    tile("Excluded", (excl.length).toLocaleString(),
+         excl.length ? fmtBig(s.excluded_candidates) + " skipped" : "none carried"),
     tile("Key", s.key, "target card", true),
   ];
   $("tiles").innerHTML = tiles.join("");
