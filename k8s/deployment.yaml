@@ -41,6 +41,7 @@ spec:
             - --pattern=dddY-****-****-****-****
             - --charset=full
             - --block-size=4096
+            - --order=random
             - --lease-secs=900
           env:
             - name: BALLET_ADMIN_TOKEN

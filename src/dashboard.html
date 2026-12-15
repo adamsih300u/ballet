@@ -124,6 +124,16 @@ function fmtBig(str) {
   if (n >= 1e7) return n.toExponential(2);
   return n.toLocaleString();
 }
+function fmtPct(pct) {
+  // Progress percentage in plain decimal only, never E-notation. The value is
+  // almost always microscopic, so for tiny values we pad with leading zeros to
+  // keep 3 significant figures rather than fall back to 1.23e-25 style output.
+  if (!(pct > 0)) return "0";
+  if (pct >= 0.0001) return pct.toFixed(6);
+  const exp = Math.floor(Math.log10(pct)); // negative for pct < 1
+  const decimals = Math.min(100, 2 - exp); // 2 => 3 significant figures
+  return pct.toFixed(decimals);
+}
 function fmtDuration(secs) {
   secs = Math.floor(secs);
   const d = Math.floor(secs / 86400);
@@ -153,8 +163,8 @@ function render(s) {
   const completed = Number(s.completed_blocks);
   const totalBlocks = Number(s.total_blocks);
   const pct = totalBlocks > 0 ? (completed / totalBlocks) * 100 : 0;
-  // Retain many digits: this percentage is almost always microscopic.
-  const pctStr = pct === 0 ? "0" : pct < 0.0001 ? pct.toExponential(3) : pct.toFixed(6);
+  // Plain decimal only; the percentage is almost always microscopic.
+  const pctStr = fmtPct(pct);
 
   $("bar").style.width = Math.min(100, Math.max(pct, pct > 0 ? 0.4 : 0)) + "%";
   $("bar-label").textContent =
