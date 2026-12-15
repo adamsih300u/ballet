@@ -1309,6 +1309,36 @@ struct EnqueueResp {
     message: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct OrderReq {
+    /// "sequential" or "random".
+    order: String,
+}
+
+#[derive(Serialize)]
+struct OrderResp {
+    status: String,
+    order: &'static str,
+    message: String,
+}
+
+impl Order {
+    fn as_str(self) -> &'static str {
+        match self {
+            Order::Sequential => "sequential",
+            Order::Random => "random",
+        }
+    }
+    /// Parse a mode name case-insensitively; accepts "seq"/"rand" shorthands.
+    fn parse(s: &str) -> Option<Order> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sequential" | "seq" => Some(Order::Sequential),
+            "random" | "rand" => Some(Order::Random),
+            _ => None,
+        }
+    }
+}
+
 // ---- Coordinator server -----------------------------------------------------
 
 fn header_value(req: &tiny_http::Request, name: &str) -> Option<String> {
@@ -1689,7 +1719,8 @@ fn handle_request(
         || path == "/status"
         || path == "/api/status"
         || path == "/api/state"
-        || path == "/admin/enqueue";
+        || path == "/admin/enqueue"
+        || path == "/admin/order";
 
     // --- Worker endpoints: guarded by the shared worker token (if set) ---------
     if is_worker_route {
@@ -1812,6 +1843,46 @@ fn handle_request(
                     }
                 }
             }
+            (true, "/admin/order") => {
+                // Flip allocation order on a LIVE coordinator, no restart. Safe at
+                // any time: every hand-out skips done/leased blocks regardless of
+                // order, so switching only changes which unclaimed block comes next
+                // and never loses or re-grinds progress. Not persisted: a restart
+                // reverts to the --order flag the Deployment was launched with.
+                let mut body = String::new();
+                let _ = request.as_reader().read_to_string(&mut body);
+                match serde_json::from_str::<OrderReq>(&body) {
+                    Ok(req) => match Order::parse(&req.order) {
+                        Some(o) => {
+                            let changed = coord.order != o;
+                            coord.order = o;
+                            coord.save();
+                            let resp = OrderResp {
+                                status: "ok".into(),
+                                order: o.as_str(),
+                                message: if changed {
+                                    format!("allocation order switched to {}", o.as_str())
+                                } else {
+                                    format!("allocation order already {}", o.as_str())
+                                },
+                            };
+                            respond_json(
+                                request,
+                                200,
+                                serde_json::to_string(&resp).unwrap_or_default(),
+                            );
+                        }
+                        None => respond_json(
+                            request,
+                            400,
+                            "{\"status\":\"order must be 'sequential' or 'random'\"}".into(),
+                        ),
+                    },
+                    Err(e) => {
+                        respond_json(request, 400, format!("{{\"status\":\"bad request: {e}\"}}"))
+                    }
+                }
+            }
             _ => respond_json(request, 405, "{\"status\":\"method not allowed\"}".into()),
         }
         return;
@@ -1842,10 +1913,7 @@ fn status_resp(coord: &Coord) -> StatusResp<'_> {
             .iter()
             .fold(0u128, |a, p| a.saturating_add(p.total))
             .to_string(),
-        order: match coord.order {
-            Order::Sequential => "sequential",
-            Order::Random => "random",
-        },
+        order: coord.order.as_str(),
     }
 }
 
@@ -2332,6 +2400,25 @@ mod tests {
             handed,
             (0u128..64).collect::<Vec<_>>(),
             "random order should not be front-to-back"
+        );
+    }
+
+    #[test]
+    fn order_parse_roundtrips_and_rejects_garbage() {
+        assert_eq!(Order::parse("random"), Some(Order::Random));
+        assert_eq!(Order::parse("RANDOM"), Some(Order::Random));
+        assert_eq!(Order::parse(" rand "), Some(Order::Random));
+        assert_eq!(Order::parse("sequential"), Some(Order::Sequential));
+        assert_eq!(Order::parse("seq"), Some(Order::Sequential));
+        assert_eq!(Order::parse("nonsense"), None);
+        assert_eq!(Order::parse(""), None);
+        assert_eq!(Order::Random.as_str(), "random");
+        assert_eq!(Order::Sequential.as_str(), "sequential");
+        // Name and parser must round-trip so the dashboard toggle is stable.
+        assert_eq!(Order::parse(Order::Random.as_str()), Some(Order::Random));
+        assert_eq!(
+            Order::parse(Order::Sequential.as_str()),
+            Some(Order::Sequential)
         );
     }
 }

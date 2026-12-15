@@ -110,9 +110,9 @@ should never leak progress, **viewing is gated**:
 - **Workers** authenticate with the `--token` secret via the `X-Ballet-Token`
   header on `POST /claim` and `POST /report`.
 - **Admins** authenticate with `--admin-token` via HTTP Basic Auth (any username,
-  that password) on the dashboard `/`, the JSON `GET /api/status`, and
-  `POST /admin/enqueue`. With no `--admin-token` set, those endpoints return 403
-  (the secure default for an exposed box).
+  that password) on the dashboard `/`, the JSON `GET /api/status`,
+  `POST /admin/enqueue`, and `POST /admin/order`. With no `--admin-token` set,
+  those endpoints return 403 (the secure default for an exposed box).
 
 The dashboard shows a progress bar, block/candidate/lease/hit stats, the hits
 table, and a **"designate next blocks"** form: enter a candidate `start` index and
@@ -128,8 +128,21 @@ modes still prefer reclaimed (dead-worker) blocks first and never double-hand a
 block that is done or leased, so coverage within the fleet stays disjoint either
 way, and the mode is purely how the *remaining* space is chosen.
 
+You can flip the mode on a **live** coordinator with no restart, either from the
+dashboard's "Allocation order" button or directly:
+
+```sh
+curl -u admin:$BALLET_ADMIN_TOKEN -H 'Content-Type: application/json' \
+     -d '{"order":"random"}' https://your-host/admin/order
+```
+
+Switching is always safe: every hand-out skips done and leased blocks regardless
+of mode, so a flip only changes which unclaimed block comes next and never loses
+or re-grinds progress. The live mode is not persisted, so a restart reverts to
+the `--order` flag the coordinator was launched with.
+
 Order does not change the space fingerprint and is not stored in the ledger, so
-you can flip it on a restart without a reset. For a solo exhaustive search the
+you can also flip it on a restart without a reset. For a solo exhaustive search the
 expected time to a hit is identical. Random mode is cheap insurance for one case:
 if other searchers grind the same space in order, the untouched probability mass
 drifts into the space's tail, and random sampling puts you there instead of

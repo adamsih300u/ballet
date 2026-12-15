@@ -110,6 +110,19 @@
       </p>
     </div>
   </section>
+
+  <section>
+    <h2>Allocation order</h2>
+    <div class="card">
+      <p class="hint" style="margin-top:0">
+        Current mode: <code id="order-now">—</code>. Switching is live and safe: every
+        hand-out skips finished and leased blocks regardless of mode, so nothing is lost
+        or re-ground. Reverts to the launch flag on a coordinator restart.
+      </p>
+      <button type="button" id="order-btn">Switch order</button>
+      <div id="order-msg"></div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -177,6 +190,7 @@ function render(s) {
     tile("Queue depth", s.requeue_len, "designated / reclaimed"),
     tile("Frontier block", Number(s.contiguous_frontier_block).toLocaleString(),
          "next fresh " + Number(s.next_block).toLocaleString()),
+    tile("Order", s.order || "—", "block allocation"),
     tile("Uptime", fmtDuration(s.up_secs), s.stop ? "STOPPED (hit)" : "running"),
     tile("Hits", (s.hits ? s.hits.length : 0), s.stop ? "search halted" : "searching"),
     tile("Excluded", (excl.length).toLocaleString(),
@@ -184,6 +198,14 @@ function render(s) {
     tile("Key", s.key, "target card", true),
   ];
   $("tiles").innerHTML = tiles.join("");
+
+  // Allocation-order control reflects the live mode and offers the opposite.
+  const order = s.order || "";
+  $("order-now").textContent = order || "—";
+  const next = order === "random" ? "sequential" : "random";
+  const btn = $("order-btn");
+  btn.textContent = "Switch to " + next;
+  btn.dataset.next = next;
 
   const hits = s.hits || [];
   if (hits.length === 0) {
@@ -228,6 +250,28 @@ $("enq-form").addEventListener("submit", async (ev) => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ start, count }),
+    });
+    const j = await r.json();
+    if (r.ok && j.status === "ok") {
+      msg.className = "ok"; msg.textContent = "✓ " + j.message;
+      poll();
+    } else {
+      msg.className = "err"; msg.textContent = j.status || ("HTTP " + r.status);
+    }
+  } catch (e) {
+    msg.className = "err"; msg.textContent = "Request failed: " + e.message;
+  }
+});
+
+$("order-btn").addEventListener("click", async () => {
+  const msg = $("order-msg");
+  const next = $("order-btn").dataset.next || "random";
+  msg.className = ""; msg.textContent = "Switching to " + next + "…";
+  try {
+    const r = await fetch("admin/order", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ order: next }),
     });
     const j = await r.json();
     if (r.ok && j.status === "ok") {
